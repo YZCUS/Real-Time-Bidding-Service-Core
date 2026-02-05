@@ -1,0 +1,13 @@
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: rtb-redis
+    ports:
+      - "6380:6379" # External 6380 to avoid conflict with Geo project
+    volumes:
+      - redis_data:/data
+
+volumes:
+  redis_data:
+
+

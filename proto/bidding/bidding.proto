@@ -1,0 +1,55 @@
+syntax = "proto3";
+
+package bidding;
+
+option go_package = "github.com/YZCUS/rtb-service-core/internal/proto/bidding";
+
+// BiddingService handles real-time bid requests between ad exchange and bidding agents
+service BiddingService {
+  // StreamBids - Bidirectional streaming for real-time bidding
+  // Ad exchange sends bid requests, bidding service streams back responses
+  rpc StreamBids(stream BidRequest) returns (stream BidResponse);
+  
+  // Budget management
+  rpc SetBudget(SetBudgetRequest) returns (SetBudgetResponse);
+  rpc GetBudget(GetBudgetRequest) returns (GetBudgetResponse);
+}
+
+// BidRequest represents an incoming bid request from ad exchange
+message BidRequest {
+  string request_id = 1;
+  string ad_slot_id = 2;
+  string user_id = 3;
+  double floor_price = 4;
+  int64 timestamp = 5;
+}
+
+// BidResponse represents our bid response
+message BidResponse {
+  string request_id = 1;
+  string advertiser_id = 2;
+  double bid_price = 3;
+  string ad_creative_id = 4;
+  bool won = 5;
+  string error = 6;  // Empty if no error
+}
+
+// Budget management messages
+message SetBudgetRequest {
+  string advertiser_id = 1;
+  int64 amount = 2;  // Budget in cents
+}
+
+message SetBudgetResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+message GetBudgetRequest {
+  string advertiser_id = 1;
+}
+
+message GetBudgetResponse {
+  int64 remaining = 1;
+  string error = 2;
+}
