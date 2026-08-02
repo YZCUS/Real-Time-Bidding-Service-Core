@@ -1,142 +1,185 @@
 # Real-Time Bidding Service Core
 
-A high-performance RTB (Real-Time Bidding) service built with Go, featuring:
+A compact Go service that demonstrates three backend engineering concerns in one
+repeatable flow:
 
-- **10k+ QPS** throughput using Goroutines and Channels
-- **Atomic budget enforcement** with Redis Lua scripts
-- **gRPC streaming interface** for low-latency bidding
+- a bounded worker pool with load shedding and request deadlines;
+- atomic, TTL-preserving budget authorization by immediate Redis deduction;
+- a real bidirectional gRPC API with HTTP readiness and runtime statistics.
+
+The repository is intentionally small enough to explain in an interview. It is
+an interview-sized RTB core, not a complete production ad exchange.
 
 ## Architecture
 
-```
-                    ┌─────────────────────────────────┐
-                    │         Ad Exchange             │
-                    └───────────────┬─────────────────┘
-                                    │ gRPC Stream
-                    ┌───────────────▼─────────────────┐
-                    │       BiddingService            │
-                    │    (StreamBids - Bidirectional) │
-                    └───────────────┬─────────────────┘
-                                    │
-        ┌───────────────────────────┼───────────────────────────┐
-        │                           │                           │
-┌───────▼───────┐          ┌────────▼────────┐         ┌────────▼────────┐
-│  Worker Pool  │          │  Worker Pool    │         │  Worker Pool    │
-│  (Goroutine)  │          │  (Goroutine)    │         │  (Goroutine)    │
-└───────┬───────┘          └────────┬────────┘         └────────┬────────┘
-        │                           │                           │
-        └───────────────────────────┼───────────────────────────┘
-                                    │ Channel
-                    ┌───────────────▼─────────────────┐
-                    │        Budget Limiter           │
-                    │     (Lua Script - Atomic)       │
-                    └───────────────┬─────────────────┘
-                                    │
-                    ┌───────────────▼─────────────────┐
-                    │            Redis                │
-                    └─────────────────────────────────┘
+```text
+demo client
+    │
+    │ bidirectional gRPC stream
+    ▼
+BiddingService ──► bounded worker pool ──► Redis Lua hard-cap deduction
+    │                         │
+    └── unary budget RPCs     └── processed / success / dropped metrics
+                                      │
+                                      ▼
+                              HTTP /health and /stats
 ```
 
-## Project Structure
+The stream has one receiver and one sender. Receiving and bid work may overlap,
+but responses are sent in request order by one goroutine. That keeps gRPC stream
+writes safe at the cost of possible head-of-line blocking behind a slow request.
+Redis performs each check-and-deduct operation atomically.
 
-```
-├── cmd/server/main.go           # Entry point
-├── internal/
-│   ├── bidprocessor/
-│   │   ├── processor.go         # Worker pool implementation
-│   │   └── processor_test.go    # Benchmarks included
-│   ├── budgetlimiter/
-│   │   ├── limiter.go           # Redis Lua budget enforcement
-│   │   ├── scripts.go           # Lua scripts
-│   │   └── limiter_test.go      # Concurrent tests
-│   ├── proto/bidding/
-│   │   └── bidding.go           # Proto message types
-│   └── server/
-│       └── server.go            # gRPC server implementation
-├── proto/bidding/bidding.proto  # gRPC service definition
-├── docker-compose.yml           # Redis container
-├── Makefile
-└── go.mod
-```
+## Five-minute quick start
 
-## Quick Start
+Prerequisites: Go 1.21+, Docker with Compose, and ports `50051`, `8080`, and
+`6380` available.
+
+The runtime and demo do not need protobuf tooling. Regenerating the checked-in
+stubs with `make proto` additionally requires `protoc`; the Go generator
+versions are installed locally and pinned by the Makefile.
+
+Terminal 1:
 
 ```bash
-# Start Redis
-make docker-up
-
-# Run server
-go run cmd/server/main.go
-
-# Run tests
-make test
-
-# Run benchmarks
-make bench
+make run
 ```
 
-## Key Features
+`make run` starts Redis, waits until it is healthy, and then starts the gRPC and
+HTTP servers.
 
-### 1. High-Concurrency Bid Processing (10k+ QPS)
+Terminal 2:
 
-- **Worker Pool**: 100 goroutines processing bids concurrently
-- **Buffered Channel**: 10,000 request queue for non-blocking submission
-- **Non-blocking API**: `Submit()` returns immediately with response channel
-
-```go
-processor := bidprocessor.New(budget, bidprocessor.DefaultConfig())
-processor.Start()
-
-responseCh := processor.Submit(bidRequest)  // Non-blocking
-response := <-responseCh                     // Wait for result
+```bash
+make demo
 ```
 
-### 2. Distributed Rate Limiter (Redis Lua)
+The demo resets advertiser `adv-001` to a 220-cent budget, sends three fixed
+requests with a `$1.00` floor, and verifies:
 
-Atomic budget deduction across multiple service instances:
+- two `$1.10` bids are accepted;
+- the third bid is rejected for insufficient budget;
+- the remaining budget is zero;
+- the `/stats` changes match the three requests.
 
-```lua
--- Atomic budget check and deduction
-local current = redis.call('GET', KEYS[1])
-if current >= cost then
-    redis.call('SET', KEYS[1], current - cost)
-    return remaining
-else
-    return -1  -- Insufficient budget
-end
+The client sends the first two requests before reading either response, then
+sends the third after those two deductions complete. This proves multiple
+in-flight stream requests while keeping the third rejection deterministic. It
+compares statistics before and after the run, so use a dedicated local instance
+where unrelated traffic cannot change the shared metrics.
+
+Optional checks:
+
+```bash
+curl http://127.0.0.1:8080/health
+curl http://127.0.0.1:8080/stats
 ```
 
-### 3. gRPC Streaming Interface
+Stop the foreground server with `Ctrl+C`, then stop Redis with
+`make docker-down`.
 
-Bidirectional streaming for real-time communication:
+See [docs/INTERVIEW_DEMO.md](docs/INTERVIEW_DEMO.md) for a ready-to-present
+walkthrough and honest scope boundaries.
+
+## API
+
+The protobuf contract is in
+[`proto/bidding/bidding.proto`](proto/bidding/bidding.proto):
 
 ```protobuf
 service BiddingService {
   rpc StreamBids(stream BidRequest) returns (stream BidResponse);
+  rpc SetBudget(SetBudgetRequest) returns (SetBudgetResponse);
+  rpc GetBudget(GetBudgetRequest) returns (GetBudgetResponse);
 }
 ```
 
-## Testing
+Unary management failures use gRPC status codes; the stream keeps a per-bid
+`error` field so one rejected bid does not terminate the whole stream. The
+checked-in Go stubs live under `internal/` for this service and demo client;
+external consumers should generate their own client from the source proto.
+
+For this demo, budgets are integer cents and `floor_price` / `bid_price` are
+dollar values for one simulated auction. A budget-approved response immediately
+deducts the amount and uses the existing `won` field as a simplified
+simulated-win flag. A production RTB system would create an idempotent hold at
+bid time and settle or release it only after a separate auction-result event.
+
+## Correctness guarantees
+
+- **No overspend under concurrency:** Redis executes check and deduction as one
+  Lua operation.
+- **Exact money arithmetic:** Redis integer commands perform the subtraction;
+  Lua only checks the sign and returns the exact remainder as a string.
+- **TTL preservation:** deductions do not remove an existing campaign expiry.
+- **No late charge after a queue timeout:** the request deadline travels with
+  the queued job.
+- **No automatic replay of deductions:** the runtime Redis client disables
+  transparent retries because the deduction script is not idempotent.
+- **Safe shutdown:** new submissions are rejected once shutdown starts, and
+  stopping more than once is safe.
+- **Bounded pressure:** a full queue returns `queue full` instead of growing
+  memory without limit; oversized gRPC requests and identifier fields are
+  rejected before they can occupy that queue.
+- **Serialized stream writes:** only one goroutine sends responses on a given
+  gRPC stream.
+
+## Development
 
 ```bash
-# Unit tests with coverage
-go test ./... -v -cover
+# Unit and Redis-backed integration tests
+make test
 
-# Concurrent budget deduction test
-go test ./internal/budgetlimiter -run TestLimiter_DeductBudget_Concurrent
+# Concurrency verification
+make test-race
 
-# Benchmark throughput
-go test ./internal/bidprocessor -bench=BenchmarkProcessor_Submit -benchtime=5s
+# Tests plus static analysis
+make verify
+
+# Reproducible benchmark (quote the result from the machine you ran it on)
+make bench
+
+# Regenerate checked-in protobuf code with pinned local tools
+make proto
+
+# Verify generated code is current
+make proto-check
 ```
+
+The project deliberately does not publish a fixed QPS claim. Throughput depends
+on the host, Redis latency, worker count, and benchmark setup; `make bench`
+provides reproducible evidence for the current environment.
 
 ## Configuration
 
-| Env Variable | Default | Description |
-|-------------|---------|-------------|
-| `REDIS_ADDR` | `localhost:6380` | Redis connection |
-| `GRPC_PORT` | `50051` | gRPC server port |
-| `HTTP_PORT` | `8080` | HTTP server port (health/stats) |
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `REDIS_ADDR` | `127.0.0.1:6380` | Redis endpoint |
+| `LISTEN_ADDR` | `127.0.0.1` | Local bind address |
+| `GRPC_PORT` | `50051` | gRPC port |
+| `HTTP_PORT` | `8080` | HTTP health/stats port |
 
-## License
+The local-only default avoids exposing unauthenticated demo endpoints to
+the network.
 
-MIT
+## Production boundaries
+
+Before production use, add authenticated/TLS endpoints, request idempotency
+receipts, auction-result settlement/refunds, pacing, durable event delivery,
+multi-advertiser targeting, tracing, and Redis HA. The current runtime is
+fail-closed: if Redis cannot authorize the deduction, the service does not bid.
+Disabling transparent Redis retries prevents hidden command replay, but duplicate
+request IDs and commit-unknown network failures still require those receipts.
+
+## Project layout
+
+```text
+cmd/server/                  API process and graceful shutdown
+cmd/demo/                    deterministic interview client
+internal/bidprocessor/       worker pool and lifecycle
+internal/budgetlimiter/      Redis budget invariant
+internal/server/             gRPC service implementation
+internal/proto/bidding/      generated protobuf and gRPC code
+proto/bidding/               source protobuf contract
+docs/INTERVIEW_DEMO.md       interview walkthrough and talk track
+```

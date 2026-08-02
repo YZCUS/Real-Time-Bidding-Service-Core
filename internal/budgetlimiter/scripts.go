@@ -3,30 +3,18 @@ package budgetlimiter
 // Lua script for atomic budget deduction
 // KEYS[1]: budget key (advertiser_id)
 // ARGV[1]: cost amount
-// Returns: remaining budget if successful, -1 if insufficient
+// Returns: exact remaining budget string if successful, or a status string
 const DeductBudgetScript = `
-local current = redis.call('GET', KEYS[1])
-if not current then
-    return -1
+if redis.call('EXISTS', KEYS[1]) == 0 then
+    return 'budget_not_found'
 end
 
-current = tonumber(current)
-local cost = tonumber(ARGV[1])
+local remaining = redis.call('DECRBY', KEYS[1], ARGV[1])
 
-if current >= cost then
-    local remaining = current - cost
-    redis.call('SET', KEYS[1], remaining)
-    return remaining
-else
-    return -1
+if remaining < 0 then
+    redis.call('INCRBY', KEYS[1], ARGV[1])
+    return 'insufficient_budget'
 end
-`
 
-// Lua script for atomic budget check without deduction
-const CheckBudgetScript = `
-local current = redis.call('GET', KEYS[1])
-if not current then
-    return 0
-end
-return tonumber(current)
+return redis.call('GET', KEYS[1])
 `

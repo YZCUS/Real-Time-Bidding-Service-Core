@@ -1,29 +1,64 @@
-.PHONY: proto run test bench docker-up docker-down clean
+MODULE := github.com/YZCUS/rtb-service-core
+TOOLS_DIR := $(CURDIR)/bin
+PROTOC_GEN_GO_VERSION := v1.34.2
+PROTOC_GEN_GO_GRPC_VERSION := v1.4.0
+PROTOC_GEN_GO := $(TOOLS_DIR)/protoc-gen-go
+PROTOC_GEN_GO_GRPC := $(TOOLS_DIR)/protoc-gen-go-grpc
+SERVER_BIN := $(TOOLS_DIR)/rtb-server
 
-# Generate protobuf code
-proto:
-	protoc --go_out=. --go-grpc_out=. proto/bidding/bidding.proto
+.PHONY: tools proto proto-check build run demo test test-race verify bench \
+	docker-up docker-down clean
 
-# Run the server
-run: docker-up
-	go run cmd/server/main.go
+# Install pinned Go protobuf generators locally.
+tools: $(PROTOC_GEN_GO) $(PROTOC_GEN_GO_GRPC)
 
-# Run tests
-test:
-	go test ./... -v -cover
+$(PROTOC_GEN_GO):
+	mkdir -p $(TOOLS_DIR)
+	GOBIN=$(TOOLS_DIR) go install google.golang.org/protobuf/cmd/protoc-gen-go@$(PROTOC_GEN_GO_VERSION)
 
-# Run benchmarks
-bench:
-	go test ./internal/bidprocessor -bench=. -benchtime=5s
+$(PROTOC_GEN_GO_GRPC):
+	mkdir -p $(TOOLS_DIR)
+	GOBIN=$(TOOLS_DIR) go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@$(PROTOC_GEN_GO_GRPC_VERSION)
 
-# Start Redis
+# Generate protobuf and gRPC code at the go_package path.
+proto: tools
+	PATH="$(TOOLS_DIR):$$PATH" protoc \
+		--go_out=. --go_opt=module=$(MODULE) \
+		--go-grpc_out=. --go-grpc_opt=module=$(MODULE) \
+		proto/bidding/bidding.proto
+
+proto-check: proto
+	git diff --exit-code -- internal/proto/bidding
+
+build:
+	mkdir -p $(TOOLS_DIR)
+	go build -o $(SERVER_BIN) ./cmd/server
+
+# Start Redis, wait for readiness, then run the API server.
+run: docker-up build
+	$(SERVER_BIN)
+
+# Run the streaming interview client against a running server.
+demo:
+	@go run ./cmd/demo
+
+test: docker-up
+	go test ./... -cover
+
+test-race: docker-up
+	go test -race ./...
+
+verify: test-race
+	go vet ./...
+
+bench: docker-up
+	go test ./internal/bidprocessor -run '^$$' -bench=. -benchmem -benchtime=5s
+
 docker-up:
-	docker-compose up -d
+	@docker compose --progress quiet up -d --wait
 
-# Stop Redis
 docker-down:
-	docker-compose down
+	docker compose down
 
-# Clean generated files
 clean:
-	rm -rf internal/proto
+	go clean -testcache

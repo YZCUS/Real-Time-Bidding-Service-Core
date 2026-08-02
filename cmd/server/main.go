@@ -1,86 +1,227 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
+	"time"
 
+	"github.com/YZCUS/rtb-service-core/internal/bidprocessor"
+	pb "github.com/YZCUS/rtb-service-core/internal/proto/bidding"
 	"github.com/YZCUS/rtb-service-core/internal/server"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/reflection"
 )
 
-func main() {
-	redisAddr := getEnv("REDIS_ADDR", "localhost:6380")
-	grpcPort := getEnv("GRPC_PORT", "50051")
-	httpPort := getEnv("HTTP_PORT", "8080")
+const (
+	defaultShutdownTimeout = 5 * time.Second
+	maxGRPCRequestBytes    = 4 << 10
+)
 
-	srv := server.NewBiddingServer(redisAddr)
-	srv.Start()
+type config struct {
+	RedisAddr      string
+	ListenAddr     string
+	GRPCPort       string
+	HTTPPort       string
+	ShutdownPeriod time.Duration
+}
+
+type serviceStatus interface {
+	Ready(context.Context) error
+	Stats() bidprocessor.Stats
+}
+
+type shutdownService interface {
+	BeginShutdown()
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if err := run(ctx, loadConfig()); err != nil {
+		log.Fatalf("server failed: %v", err)
+	}
+}
+
+func run(ctx context.Context, cfg config) error {
+	srv, err := server.NewBiddingServer(cfg.RedisAddr)
+	if err != nil {
+		return err
+	}
 	defer srv.Stop()
 
-	// Start gRPC listener
-	lis, err := net.Listen("tcp", ":"+grpcPort)
+	grpcAddr := net.JoinHostPort(cfg.ListenAddr, cfg.GRPCPort)
+	grpcListener, err := net.Listen("tcp", grpcAddr)
 	if err != nil {
-		log.Fatalf("Failed to listen on port %s: %v", grpcPort, err)
+		return fmt.Errorf("listen for gRPC on %s: %w", grpcAddr, err)
+	}
+	defer grpcListener.Close()
+
+	httpAddr := net.JoinHostPort(cfg.ListenAddr, cfg.HTTPPort)
+	httpListener, err := net.Listen("tcp", httpAddr)
+	if err != nil {
+		return fmt.Errorf("listen for HTTP on %s: %w", httpAddr, err)
+	}
+	defer httpListener.Close()
+
+	srv.Start()
+
+	// The current schema is small; rejecting oversized messages prevents a
+	// client from filling the bounded queue with multi-megabyte requests.
+	grpcServer := grpc.NewServer(grpc.MaxRecvMsgSize(maxGRPCRequestBytes))
+	pb.RegisterBiddingServiceServer(grpcServer, srv)
+	reflection.Register(grpcServer)
+
+	httpServer := &http.Server{
+		Handler:           newHTTPHandler(srv),
+		ReadHeaderTimeout: 2 * time.Second,
+		IdleTimeout:       30 * time.Second,
 	}
 
-	log.Printf("gRPC server listening on :%s", grpcPort)
-
-	// Simple HTTP server for health checks and stats
-	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("OK"))
-	})
-
-	http.HandleFunc("/stats", func(w http.ResponseWriter, r *http.Request) {
-		stats := srv.Stats()
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"processed":` + itoa(stats.Processed) +
-			`,"success":` + itoa(stats.Success) +
-			`,"dropped":` + itoa(stats.Dropped) +
-			`,"queue_len":` + itoa(int64(stats.QueueLen)) + `}`))
-	})
-
+	serveErrors := make(chan error, 2)
 	go func() {
-		log.Printf("HTTP server listening on :%s", httpPort)
-		if err := http.ListenAndServe(":"+httpPort, nil); err != nil {
-			log.Printf("HTTP server error: %v", err)
+		if serveErr := grpcServer.Serve(grpcListener); serveErr != nil &&
+			!errors.Is(serveErr, grpc.ErrServerStopped) {
+			serveErrors <- fmt.Errorf("gRPC server: %w", serveErr)
+		}
+	}()
+	go func() {
+		if serveErr := httpServer.Serve(httpListener); serveErr != nil &&
+			!errors.Is(serveErr, http.ErrServerClosed) {
+			serveErrors <- fmt.Errorf("HTTP server: %w", serveErr)
 		}
 	}()
 
-	// Graceful shutdown
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	log.Printf("gRPC server listening on %s", grpcAddr)
+	log.Printf("HTTP health and stats listening on http://%s", httpAddr)
 
+	var runErr error
+	select {
+	case <-ctx.Done():
+		log.Println("Shutdown requested")
+	case runErr = <-serveErrors:
+		log.Printf("Server stopped unexpectedly: %v", runErr)
+	}
+
+	shutdownPeriod := cfg.ShutdownPeriod
+	if shutdownPeriod <= 0 {
+		shutdownPeriod = defaultShutdownTimeout
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownPeriod)
+	defer cancel()
+
+	if err := shutdownServers(shutdownCtx, srv, grpcServer, httpServer); err != nil && runErr == nil {
+		runErr = err
+	}
+	return runErr
+}
+
+func shutdownServers(
+	ctx context.Context,
+	service shutdownService,
+	grpcServer *grpc.Server,
+	httpServer *http.Server,
+) error {
+	service.BeginShutdown()
+
+	httpResult := make(chan error, 1)
 	go func() {
-		<-quit
-		log.Println("Shutting down...")
-		lis.Close()
+		httpResult <- httpServer.Shutdown(ctx)
 	}()
 
-	// Note: In production, you would register the gRPC service here
-	// grpcServer := grpc.NewServer()
-	// pb.RegisterBiddingServiceServer(grpcServer, srv)
-	// grpcServer.Serve(lis)
+	grpcStopped := make(chan struct{})
+	go func() {
+		grpcServer.GracefulStop()
+		close(grpcStopped)
+	}()
 
-	log.Println("Server started. Press Ctrl+C to exit.")
-	log.Printf("  gRPC: localhost:%s", grpcPort)
-	log.Printf("  HTTP: localhost:%s/health, localhost:%s/stats", httpPort, httpPort)
+	select {
+	case <-grpcStopped:
+	case <-ctx.Done():
+		grpcServer.Stop()
+		<-grpcStopped
+	}
 
-	// Wait for shutdown signal
-	<-quit
-	log.Println("Server exited")
+	httpErr := <-httpResult
+	if httpErr != nil {
+		return fmt.Errorf("shut down HTTP server: %w", httpErr)
+	}
+	return nil
+}
+
+func newHTTPHandler(service serviceStatus) http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(r.Context(), 500*time.Millisecond)
+		defer cancel()
+		if err := service.Ready(ctx); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+
+	mux.HandleFunc("/stats", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+
+		stats := service.Stats()
+		writeJSON(w, http.StatusOK, struct {
+			Processed int64 `json:"processed"`
+			Success   int64 `json:"success"`
+			Dropped   int64 `json:"dropped"`
+			QueueLen  int   `json:"queue_len"`
+		}{
+			Processed: stats.Processed,
+			Success:   stats.Success,
+			Dropped:   stats.Dropped,
+			QueueLen:  stats.QueueLen,
+		})
+	})
+
+	return mux
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(value); err != nil {
+		log.Printf("encode HTTP response: %v", err)
+	}
+}
+
+func loadConfig() config {
+	return config{
+		RedisAddr:      getEnv("REDIS_ADDR", "127.0.0.1:6380"),
+		ListenAddr:     getEnv("LISTEN_ADDR", "127.0.0.1"),
+		GRPCPort:       getEnv("GRPC_PORT", "50051"),
+		HTTPPort:       getEnv("HTTP_PORT", "8080"),
+		ShutdownPeriod: defaultShutdownTimeout,
+	}
 }
 
 func getEnv(key, fallback string) string {
-	if value, ok := os.LookupEnv(key); ok {
+	if value, ok := os.LookupEnv(key); ok && strings.TrimSpace(value) != "" {
 		return value
 	}
 	return fallback
-}
-
-func itoa(n int64) string {
-	return string(rune(n)) // Simple conversion for demo
 }
