@@ -3,14 +3,21 @@ package budgetlimiter
 import (
 	"context"
 	"errors"
+	"strconv"
 
 	"github.com/go-redis/redis/v8"
 )
 
 var (
-	ErrInsufficientBudget = errors.New("insufficient budget")
-	ErrInvalidAmount      = errors.New("invalid amount")
-	ErrBudgetNotFound     = errors.New("budget not found")
+	ErrInsufficientBudget  = errors.New("insufficient budget")
+	ErrInvalidAmount       = errors.New("invalid amount")
+	ErrInvalidAdvertiserID = errors.New("invalid advertiser ID")
+	ErrBudgetNotFound      = errors.New("budget not found")
+)
+
+const (
+	budgetNotFoundResult     = "budget_not_found"
+	insufficientBudgetResult = "insufficient_budget"
 )
 
 // Limiter implements atomic budget enforcement using Redis Lua scripts
@@ -37,6 +44,9 @@ func (l *Limiter) budgetKey(advertiserID string) string {
 
 // SetBudget initializes or updates budget for an advertiser
 func (l *Limiter) SetBudget(ctx context.Context, advertiserID string, amount int64) error {
+	if advertiserID == "" {
+		return ErrInvalidAdvertiserID
+	}
 	if amount < 0 {
 		return ErrInvalidAmount
 	}
@@ -46,10 +56,13 @@ func (l *Limiter) SetBudget(ctx context.Context, advertiserID string, amount int
 
 // GetBudget retrieves current budget for an advertiser
 func (l *Limiter) GetBudget(ctx context.Context, advertiserID string) (int64, error) {
+	if advertiserID == "" {
+		return 0, ErrInvalidAdvertiserID
+	}
 	key := l.budgetKey(advertiserID)
 	val, err := l.redis.Get(ctx, key).Int64()
 	if err == redis.Nil {
-		return 0, nil
+		return 0, ErrBudgetNotFound
 	}
 	return val, err
 }
@@ -59,13 +72,11 @@ func (l *Limiter) GetBudget(ctx context.Context, advertiserID string) (int64, er
 // - allowed: true if deduction was successful
 // - remaining: remaining budget after deduction (0 if denied)
 func (l *Limiter) DeductBudget(ctx context.Context, advertiserID string, cost int64) (bool, int64, error) {
-	if cost < 0 {
-		return false, 0, ErrInvalidAmount
+	if advertiserID == "" {
+		return false, 0, ErrInvalidAdvertiserID
 	}
-	if cost == 0 {
-		// No cost, just return current budget
-		remaining, err := l.GetBudget(ctx, advertiserID)
-		return true, remaining, err
+	if cost <= 0 {
+		return false, 0, ErrInvalidAmount
 	}
 
 	key := l.budgetKey(advertiserID)
@@ -74,17 +85,25 @@ func (l *Limiter) DeductBudget(ctx context.Context, advertiserID string, cost in
 		DeductBudgetScript,
 		[]string{key},
 		cost,
-	).Int64()
+	).Text()
 
 	if err != nil {
 		return false, 0, err
 	}
 
-	if result == -1 {
+	switch result {
+	case budgetNotFoundResult:
+		return false, 0, ErrBudgetNotFound
+	case insufficientBudgetResult:
 		return false, 0, nil
 	}
 
-	return true, result, nil
+	remaining, err := strconv.ParseInt(result, 10, 64)
+	if err != nil {
+		return false, 0, err
+	}
+
+	return true, remaining, nil
 }
 
 // Allow is a convenience method that checks and deducts budget

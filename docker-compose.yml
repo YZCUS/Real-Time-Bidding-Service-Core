@@ -3,11 +3,15 @@ services:
     image: redis:7-alpine
     container_name: rtb-redis
     ports:
-      - "6380:6379" # External 6380 to avoid conflict with Geo project
+      - "127.0.0.1:6380:6379" # Local-only demo port; avoids exposing unauthenticated Redis
     volumes:
       - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      timeout: 1s
+      retries: 30
+      start_period: 1s
 
 volumes:
   redis_data:
-
-

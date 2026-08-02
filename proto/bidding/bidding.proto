@@ -41,8 +41,10 @@ message SetBudgetRequest {
 }
 
 message SetBudgetResponse {
+  // Unary failures are returned as gRPC status errors.
   bool success = 1;
-  string error = 2;
+  reserved 2;
+  reserved "error";
 }
 
 message GetBudgetRequest {
@@ -50,6 +52,8 @@ message GetBudgetRequest {
 }
 
 message GetBudgetResponse {
+  // Unary failures are returned as gRPC status errors.
   int64 remaining = 1;
-  string error = 2;
+  reserved 2;
+  reserved "error";
 }
